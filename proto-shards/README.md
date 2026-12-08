@@ -1,4 +1,4 @@
-# Prototipo de shards (v0.2.0)
+# Prototipo de shards (v0.2.1)
 
 Servidor de prueba para ver cómo escala SpaceMMO cuando el universo se
 reparte entre varios procesos. **No toca el juego**: vive aparte en
@@ -37,6 +37,12 @@ solos desde la rama `proto-shards`.
 - **6 bytes por nave** (7 en el fotograma clave, que lleva tipo y facción):
   id, posición relativa a la celda en 12+12 bits y rumbo. Formato en
   `public/protocol.js`. Antes eran 8 bytes.
+- **Predicción local de tu nave** (5.8 del diseño): el visor simula tu
+  nave con la misma física y el mismo paso que el servidor. Cada snapshot
+  trae el estado exacto de tu nave y la última orden procesada; la
+  predicción se corrige hacia ese estado (adelantado medio ping) poco a
+  poco, repartido entre fotogramas. Las demás naves se interpolan con un
+  retraso estable de dos intervalos medios entre muestras.
 - **Visor en Pixi.js** servido por el propio shard: tocar el espacio para
   volar, botón *Saltar*, zoom, y botones para añadir o quitar bots. Arriba
   muestra fps, ping, KB/s recibidos, el piloto (nombre, saltos, estructura y
@@ -117,4 +123,3 @@ Lo que dicen:
    a ritmo completo.
 3. **Guardado duradero** en Supabase (7.1): el token solo cubre el salto,
    no un reinicio del servidor.
-4. Predicción local de la propia nave en el visor, como en el juego.

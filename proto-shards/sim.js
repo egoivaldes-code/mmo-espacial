@@ -97,7 +97,7 @@ class System {
     this.farArena = Buffer.allocUnsafe(MAX_ID * 7);
     this.nOff = new Int32Array(CELLS); this.nLen = new Int32Array(CELLS); this.nCnt = new Int32Array(CELLS);
     this.fOff = new Int32Array(CELLS); this.fLen = new Int32Array(CELLS); this.fCnt = new Int32Array(CELLS);
-    this.scratch = Buffer.allocUnsafe(MAX_ID * 7 + CELLS * 4 + MAX_GONE_PER_SEND * 2 + 16);
+    this.scratch = Buffer.allocUnsafe(MAX_ID * 7 + CELLS * 4 + MAX_GONE_PER_SEND * 2 + 64);
 
     // Puntos de batalla: los bots se concentran ahí para tener zonas densas.
     this.battlePoints = [
@@ -179,7 +179,7 @@ class System {
       ship.tx = Math.max(0, Math.min(WORLD - 1, x + ship.vx * 4));
       ship.ty = Math.max(0, Math.min(WORLD - 1, y + ship.vy * 4));
     }
-    const c = { ws, ship, inputs: 0, inputWindow: Date.now() };
+    const c = { ws, ship, inputs: 0, inputWindow: Date.now(), ack: 0 };
     this.clients.add(c);
     this.wake();
     return c;
@@ -191,13 +191,14 @@ class System {
     if (this.clients.size === 0) this.sleep();
   }
 
-  input(c, tx, ty) {
+  input(c, tx, ty, seq) {
     // Válvula de seguridad como en ChunkRoom: máx. 30 órdenes/s.
     const now = Date.now();
     if (now - c.inputWindow > 1000) { c.inputWindow = now; c.inputs = 0; }
     if (++c.inputs > 30) return;
     c.ship.tx = tx;
     c.ship.ty = ty;
+    c.ack = seq;
   }
 
   // Estado que viaja con la nave al saltar (lo firma shard.js).
@@ -434,6 +435,16 @@ class System {
         }
       }
       buf.writeUInt16LE(nCells, nCellsAt);
+      // Estado exacto de su propia nave, para la predicción local.
+      let r = me.rot % (Math.PI * 2);
+      if (r < 0) r += Math.PI * 2;
+      me.rot = r;
+      buf.writeUInt16LE(c.ack & 0xffff, o);
+      buf.writeFloatLE(mx, o + 2); buf.writeFloatLE(my, o + 6);
+      buf.writeFloatLE(me.vx, o + 10); buf.writeFloatLE(me.vy, o + 14);
+      buf.writeFloatLE(r, o + 18);
+      buf.writeUInt16LE(Math.round(me.tx), o + 22); buf.writeUInt16LE(Math.round(me.ty), o + 24);
+      o += P.OWN_BYTES;
       // Copia: ws puede encolar el buffer, y el scratch se reutiliza.
       ws.send(Buffer.from(buf.subarray(0, o)), { binary: true });
       this.stats.bytes += o;

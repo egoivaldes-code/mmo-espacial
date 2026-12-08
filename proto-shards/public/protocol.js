@@ -3,7 +3,7 @@
 // lo que viaja muchas veces por segundo va en binario, little-endian.
 //
 // Cliente -> servidor
-//   INPUT (5 bytes): u8 tipo=1 | u16 destinoX | u16 destinoY
+//   INPUT (7 bytes): u8 tipo=1 | u16 destinoX | u16 destinoY | u16 nº de orden
 //
 // Servidor -> cliente — SNAPSHOT v2 (tipo 21)
 //   u8 tipo=21 | u32 tick | u16 nBajas | nBajas × u16 id
@@ -19,6 +19,11 @@
 //   Solo viajan las naves que han cambiado desde el envío anterior, más
 //   cada nave una vez por segundo aunque esté quieta (fotograma clave, con
 //   flags). Las bajas (naves que se van o saltan) llegan en su lista.
+//
+//   Al final, solo para quien lo recibe, el estado exacto de SU nave
+//   (26 bytes), para la predicción local (5.8 del diseño):
+//     u16 última orden procesada | f32 x | f32 y | f32 vx | f32 vy |
+//     f32 rumbo | u16 destinoX | u16 destinoY
 (function (root) {
   const P = {
     INPUT: 1,
@@ -28,21 +33,24 @@
     CELL: 500,
     QSTEP: 500 / 4096,
     FLAG_BIT: 0x8000,
+    OWN_BYTES: 26,
 
     get GRID() { return Math.ceil(P.WORLD / P.CELL); },
 
-    encodeInput(tx, ty) {
-      const b = new ArrayBuffer(5);
+    encodeInput(tx, ty, seq = 0) {
+      const b = new ArrayBuffer(7);
       const v = new DataView(b);
       v.setUint8(0, P.INPUT);
       v.setUint16(1, Math.max(0, Math.min(P.WORLD - 1, tx | 0)), true);
       v.setUint16(3, Math.max(0, Math.min(P.WORLD - 1, ty | 0)), true);
+      v.setUint16(5, seq & 0xffff, true);
       return b;
     },
 
-    // fn(id, x, y, rumboRad, flags|-1) por cada nave; gone(id) por cada baja.
+    // fn(id, x, y, rumboRad, flags|-1) por cada nave; gone(id) por cada baja;
+    // own({ack, x, y, vx, vy, rot, tx, ty}) con el estado exacto de tu nave.
     // Devuelve el tick, o -1 si no es un snapshot.
-    decodeSnapshot(data, fn, gone) {
+    decodeSnapshot(data, fn, gone, own) {
       const v = data instanceof ArrayBuffer
         ? new DataView(data)
         : new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -67,6 +75,15 @@
           if (raw & P.FLAG_BIT) { flags = v.getUint8(o); o += 1; }
           fn(raw & 0x7fff, ox + (xy & 4095) * P.QSTEP, oy + (xy >>> 12) * P.QSTEP, rot, flags);
         }
+      }
+      if (own && v.byteLength - o >= P.OWN_BYTES) {
+        own({
+          ack: v.getUint16(o, true),
+          x: v.getFloat32(o + 2, true), y: v.getFloat32(o + 6, true),
+          vx: v.getFloat32(o + 10, true), vy: v.getFloat32(o + 14, true),
+          rot: v.getFloat32(o + 18, true),
+          tx: v.getUint16(o + 22, true), ty: v.getUint16(o + 24, true),
+        });
       }
       return tick;
     },

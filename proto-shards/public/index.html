@@ -118,6 +118,7 @@ button:active{background:var(--acc);color:#001}
     ents.clear();
     gatesLayer.removeChildren().forEach(c => c.destroy());
     offset = null;
+    resetOwn();
     marker.clear();
   }
 
@@ -163,6 +164,7 @@ button:active{background:var(--acc);color:#001}
         if (m.pilot) pilot = m.pilot;
       } else if (m.t === "pong") {
         pingMs = Math.round(performance.now() - m.c);
+        rttMs = rttMs * 0.7 + pingMs * 0.3;
       }
     };
     ws.onclose = () => { say("Conexión perdida, reintentando…", 0); setTimeout(() => connect(location.origin, system), 2000); };
@@ -175,7 +177,7 @@ button:active{background:var(--acc);color:#001}
     tick = P.decodeSnapshot(buf, (id, x, y, r, flags) => seen.push(id, x, y, r, flags), id => {
       const e = ents.get(id);
       if (e) { e.sp.destroy(); ents.delete(id); }
-    });
+    }, onOwnState);
     if (tick < 0) return;
     const t = tick * TICK_MS;
     // El menor retraso observado manda: offset sube rápido y baja despacio.
@@ -183,6 +185,7 @@ button:active{background:var(--acc);color:#001}
     offset = offset === null || off > offset ? off : offset + (off - offset) * 0.02;
     for (let i = 0; i < seen.length; i += 5) {
       const id = seen[i];
+      if (id === myId) continue; // tu nave va por la predicción local
       let e = ents.get(id);
       const flags = seen[i + 4];
       if (!e) {
@@ -197,14 +200,20 @@ button:active{background:var(--acc);color:#001}
       }
       const s = e.samples;
       if (s.length && s[s.length - 1].t >= t) continue;
+      // Intervalo medio entre muestras de esta nave: fija su retraso.
+      if (s.length) {
+        const dtS = t - s[s.length - 1].t;
+        if (dtS > 0 && dtS < 600) e.iv = e.iv ? e.iv * 0.85 + dtS * 0.15 : dtS;
+      }
       s.push({ t, x: seen[i + 1], y: seen[i + 2], r: seen[i + 3] });
       if (s.length > 4) s.shift();
     }
   }
 
   // Interpolación: cada nave se dibuja un poco en el pasado, entre dos
-  // muestras reales. Las lejanas llegan menos veces, así que su retraso
-  // se adapta al espacio entre sus muestras.
+  // muestras reales. El retraso de cada nave es estable (el doble de su
+  // intervalo medio entre muestras), no el último intervalo: los envíos
+  // alternan 50 y 100 ms y eso hacía saltar el punto de dibujo.
   function lerpAngle(a, b, k) { let d = b - a; d = Math.atan2(Math.sin(d), Math.cos(d)); return a + d * k; }
   function renderEntities() {
     if (offset === null) return;
@@ -214,14 +223,93 @@ button:active{background:var(--acc);color:#001}
       // Las naves quietas solo llegan una vez por segundo: margen de 2,5 s.
       if (serverNow - last.t > 2500) { e.sp.destroy(); ents.delete(id); continue; }
       if (s.length < 2) { e.sp.position.set(last.x, last.y); e.sp.rotation = last.r + Math.PI / 2; continue; }
-      const span = Math.min(400, last.t - s[s.length - 2].t);
-      const rt = serverNow - Math.max(120, span * 1.3);
+      const delay = Math.min(600, Math.max(100, (e.iv || 70) * 2));
+      const rt = serverNow - delay;
       let a = s[0], b = s[1];
       for (let i = 1; i < s.length; i++) { a = s[i - 1]; b = s[i]; if (b.t >= rt) break; }
-      const k = Math.max(0, Math.min(1, (rt - a.t) / ((b.t - a.t) || 1)));
+      const seg = (b.t - a.t) || 1;
+      // Si la muestra siguiente se retrasa, sigue un poco la trayectoria
+      // (máx. 150 ms) en vez de pararse y dar un salto al llegar.
+      const kMax = seg < 600 ? 1 + 150 / seg : 1;
+      const k = Math.max(0, Math.min(kMax, (rt - a.t) / seg));
       e.sp.position.set(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k);
       e.sp.rotation = lerpAngle(a.r, b.r, k) + Math.PI / 2;
     }
+  }
+
+  // --- Predicción local de tu nave (5.8 del diseño) -----------------------
+  // Tu nave se simula aquí con la misma física y el mismo paso (20 Hz) que
+  // el servidor, así responde al instante y se mueve suave. Con cada
+  // snapshot, el estado real del servidor se adelanta medio ping y se
+  // corrige la predicción poco a poco hacia él (de golpe si se ha ido lejos).
+  const PHYS = { MAX_SPEED: 242, ACCEL: (650 * 250) / 698, TURN: (650 * (85 * Math.PI / 180)) / 698, DRAG: 0.6 };
+  const STEP = 1 / P.TICK_HZ;
+  let rttMs = 100;
+  function stepShip(s, dt) {
+    const dx = s.tx - s.x, dy = s.ty - s.y;
+    const d = Math.hypot(dx, dy);
+    if (d > 80) {
+      const want = Math.atan2(dy, dx);
+      let diff = want - s.rot;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      const turn = PHYS.TURN * dt;
+      s.rot += Math.abs(diff) <= turn ? diff : Math.sign(diff) * turn;
+      const align = Math.max(0, Math.cos(diff));
+      const thrust = align * Math.min(1, d / 600);
+      s.vx += Math.cos(s.rot) * PHYS.ACCEL * thrust * dt;
+      s.vy += Math.sin(s.rot) * PHYS.ACCEL * thrust * dt;
+    }
+    const drag = Math.max(0, 1 - PHYS.DRAG * dt);
+    s.vx *= drag; s.vy *= drag;
+    if (d <= 80 && Math.abs(s.vx) < 2 && Math.abs(s.vy) < 2) { s.vx = 0; s.vy = 0; }
+    const sp = Math.hypot(s.vx, s.vy);
+    if (sp > PHYS.MAX_SPEED) { s.vx *= PHYS.MAX_SPEED / sp; s.vy *= PHYS.MAX_SPEED / sp; }
+    s.x = Math.max(0, Math.min(worldSize - 1, s.x + s.vx * dt));
+    s.y = Math.max(0, Math.min(worldSize - 1, s.y + s.vy * dt));
+  }
+  const own = { has: false, x: 0, y: 0, vx: 0, vy: 0, rot: 0, tx: 0, ty: 0, px: 0, py: 0, prot: 0, acc: 0, seq: 0, sp: null };
+  window.__debug = { own, ents }; // para medir la suavidad desde las pruebas
+  function resetOwn() {
+    own.has = false; own.seq = 0; own.acc = 0;
+    if (own.sp) { own.sp.destroy(); own.sp = null; }
+  }
+  function onOwnState(st) {
+    if (!own.has) {
+      Object.assign(own, { x: st.x, y: st.y, vx: st.vx, vy: st.vy, rot: st.rot, tx: st.tx, ty: st.ty,
+        px: st.x, py: st.y, prot: st.rot, acc: 0, has: true });
+      own.sp = new PIXI.Sprite(TEX[4]);
+      own.sp.anchor.set(0.5); own.sp.scale.set(3);
+      shipsLayer.addChild(own.sp);
+      return;
+    }
+    if (st.ack !== (own.seq & 0xffff)) return; // hay una orden tuya en camino: aún no
+    own.tx = st.tx; own.ty = st.ty;           // destinos que pone el servidor (p. ej. al salir de una puerta)
+    const g = { x: st.x, y: st.y, vx: st.vx, vy: st.vy, rot: st.rot, tx: st.tx, ty: st.ty };
+    const n = Math.min(20, Math.round(rttMs / 2 / 1000 / STEP));
+    for (let i = 0; i < n; i++) stepShip(g, STEP);
+    const ex = g.x - own.x, ey = g.y - own.y;
+    if (ex * ex + ey * ey > 400 * 400) {
+      Object.assign(own, { x: g.x, y: g.y, vx: g.vx, vy: g.vy, rot: g.rot, px: g.x, py: g.y, prot: g.rot });
+      return;
+    }
+    const k = 0.15;
+    own.x += ex * k; own.y += ey * k; own.px += ex * k; own.py += ey * k;
+    own.vx += (g.vx - own.vx) * k; own.vy += (g.vy - own.vy) * k;
+    own.rot = lerpAngle(own.rot, g.rot, k); own.prot = lerpAngle(own.prot, g.rot, k);
+  }
+  function updateOwn(dtMs) {
+    if (!own.has) return;
+    own.acc += dtMs / 1000;
+    let steps = 0;
+    while (own.acc >= STEP && steps < 10) {
+      own.px = own.x; own.py = own.y; own.prot = own.rot;
+      stepShip(own, STEP);
+      own.acc -= STEP; steps++;
+    }
+    if (steps === 10) own.acc = 0;
+    const a = own.acc / STEP;
+    own.sp.position.set(own.px + (own.x - own.px) * a, own.py + (own.y - own.py) * a);
+    own.sp.rotation = lerpAngle(own.prot, own.rot, a) + Math.PI / 2;
   }
 
   // --- Cámara e input -----------------------------------------------------
@@ -237,8 +325,11 @@ button:active{background:var(--acc);color:#001}
   app.stage.hitArea = app.screen;
   app.stage.on("pointertap", e => {
     if (!ws || ws.readyState !== 1) return;
-    const wx = (e.global.x - world.x) / zoom, wy = (e.global.y - world.y) / zoom;
-    ws.send(P.encodeInput(wx, wy));
+    const wx = Math.round(Math.max(0, Math.min(worldSize - 1, (e.global.x - world.x) / zoom)));
+    const wy = Math.round(Math.max(0, Math.min(worldSize - 1, (e.global.y - world.y) / zoom)));
+    own.seq = (own.seq + 1) & 0xffff;
+    own.tx = wx; own.ty = wy; // la predicción gira ya, sin esperar al servidor
+    ws.send(P.encodeInput(wx, wy, own.seq));
     marker.clear().circle(wx, wy, 60).stroke({ width: 10, color: 0x8dffb5, alpha: 0.9 });
     $("jumps").classList.remove("open");
   });
@@ -261,11 +352,14 @@ button:active{background:var(--acc);color:#001}
   let fpsFrames = 0, fpsAcc = 0, fps = 0;
   app.ticker.add(t => {
     renderEntities();
-    const me = ents.get(myId);
-    if (me) { cam.x += (me.sp.x - cam.x) * 0.15; cam.y += (me.sp.y - cam.y) * 0.15; }
+    updateOwn(t.deltaMS);
+    if (own.sp) { cam.x = own.sp.x; cam.y = own.sp.y; } // tu nave ya es suave: la cámara la sigue tal cual
     world.scale.set(zoom);
-    world.x = app.screen.width / 2 - cam.x * zoom;
-    world.y = app.screen.height / 2 - cam.y * zoom;
+    // Posición de la cámara redondeada al píxel de pantalla: sin esto el
+    // pixel art "baila" un píxel arriba y abajo al moverse.
+    const res = app.renderer.resolution;
+    world.x = Math.round((app.screen.width / 2 - cam.x * zoom) * res) / res;
+    world.y = Math.round((app.screen.height / 2 - cam.y * zoom) * res) / res;
     fpsFrames++; fpsAcc += t.deltaMS;
     if (fpsAcc >= 500) { fps = Math.round(fpsFrames * 1000 / fpsAcc); fpsFrames = 0; fpsAcc = 0; }
   });

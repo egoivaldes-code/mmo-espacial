@@ -208,7 +208,7 @@ wss.on("connection", (ws, req) => {
 
   ws.on("message", (data, isBinary) => {
     if (isBinary) {
-      if (data.length === 5 && data[0] === 1) sys.input(c, data.readUInt16LE(1), data.readUInt16LE(3));
+      if (data.length === 7 && data[0] === 1) sys.input(c, data.readUInt16LE(1), data.readUInt16LE(3), data.readUInt16LE(5));
       return;
     }
     let m;

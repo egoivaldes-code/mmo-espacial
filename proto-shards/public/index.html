@@ -267,7 +267,8 @@ button:active{background:var(--acc);color:#001}
     s.x = Math.max(0, Math.min(worldSize - 1, s.x + s.vx * dt));
     s.y = Math.max(0, Math.min(worldSize - 1, s.y + s.vy * dt));
   }
-  const own = { has: false, x: 0, y: 0, vx: 0, vy: 0, rot: 0, tx: 0, ty: 0, px: 0, py: 0, prot: 0, acc: 0, seq: 0, sp: null };
+  const own = { has: false, x: 0, y: 0, vx: 0, vy: 0, rot: 0, tx: 0, ty: 0, px: 0, py: 0, prot: 0, acc: 0, seq: 0, sp: null,
+    ex: 0, ey: 0, er: 0 }; // corrección pendiente, se reparte entre fotogramas
   window.__debug = { own, ents }; // para medir la suavidad desde las pruebas
   function resetOwn() {
     own.has = false; own.seq = 0; own.acc = 0;
@@ -289,13 +290,15 @@ button:active{background:var(--acc);color:#001}
     for (let i = 0; i < n; i++) stepShip(g, STEP);
     const ex = g.x - own.x, ey = g.y - own.y;
     if (ex * ex + ey * ey > 400 * 400) {
-      Object.assign(own, { x: g.x, y: g.y, vx: g.vx, vy: g.vy, rot: g.rot, px: g.x, py: g.y, prot: g.rot });
+      Object.assign(own, { x: g.x, y: g.y, vx: g.vx, vy: g.vy, rot: g.rot, px: g.x, py: g.y, prot: g.rot, ex: 0, ey: 0, er: 0 });
       return;
     }
-    const k = 0.15;
-    own.x += ex * k; own.y += ey * k; own.px += ex * k; own.py += ey * k;
-    own.vx += (g.vx - own.vx) * k; own.vy += (g.vy - own.vy) * k;
-    own.rot = lerpAngle(own.rot, g.rot, k); own.prot = lerpAngle(own.prot, g.rot, k);
+    // La posición no se corrige aquí de golpe: se guarda el error y
+    // updateOwn lo va absorbiendo en cada fotograma. La velocidad sí se
+    // ajusta un poco, para que el error no vuelva a crecer.
+    own.ex = ex; own.ey = ey;
+    let dr = g.rot - own.rot; own.er = Math.atan2(Math.sin(dr), Math.cos(dr));
+    own.vx += (g.vx - own.vx) * 0.15; own.vy += (g.vy - own.vy) * 0.15;
   }
   function updateOwn(dtMs) {
     if (!own.has) return;
@@ -307,6 +310,11 @@ button:active{background:var(--acc);color:#001}
       own.acc -= STEP; steps++;
     }
     if (steps === 10) own.acc = 0;
+    // Absorbe la corrección pendiente: ~63 % cada 300 ms, sin saltos.
+    const f = 1 - Math.exp(-dtMs / 300);
+    const cx = own.ex * f, cy = own.ey * f, cr = own.er * f;
+    own.x += cx; own.y += cy; own.px += cx; own.py += cy; own.rot += cr; own.prot += cr;
+    own.ex -= cx; own.ey -= cy; own.er -= cr;
     const a = own.acc / STEP;
     own.sp.position.set(own.px + (own.x - own.px) * a, own.py + (own.y - own.py) * a);
     own.sp.rotation = lerpAngle(own.prot, own.rot, a) + Math.PI / 2;

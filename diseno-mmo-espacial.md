@@ -3161,6 +3161,30 @@ decidió actuar o no sobre cada cosa, para no tener que redescubrirlo.
   alguien recuerde tocar estas líneas también. Cosmético (una barra de
   vida un pelín imprecisa), no urgente.
 
+
+### 14.5 Prototipo de shards (`proto-shards/`, aparte del juego)
+
+Primer intento de medir el techo real del punto "una sola sala global"
+de 14.4. Vive en `proto-shards/`, no toca `server/` ni `client/` y no lo
+despliega ningún workflow. Detalle completo y cifras en
+`proto-shards/README.md`.
+
+- **Reparto:** sistema N → shard `N % número_de_shards`. Todos los shards
+  conocen la misma lista de URLs, así que cualquiera enruta sin Redis. En
+  Render, un servicio web por shard, para que el balanceador aleatorio no
+  mande a nadie al proceso equivocado (ver 5.4, nota técnica).
+- **Aplica lo ya decidido:** simulación a 20 Hz desacoplada del envío,
+  tabla de `patchRate` y anillo lejano de 5.4, radio fijo de 3000 u
+  (8.4.7), salas que duermen vacías (5.3).
+- **Red:** `ws` directo con snapshots binarios de 8 bytes por nave y área
+  de interés por rejilla, en vez del estado de Colyseus.
+- **Lo que salió (máquina de 2 núcleos, generador de carga incluido):**
+  2000 jugadores en 8 sistemas van sobrados (1,5–2 ms de tick por
+  sistema, 6–8 KB/s por jugador); una batalla de 1000 jugadores a la vista
+  unos de otros supera los 50 ms de tick en los picos. El límite es la
+  batalla concentrada, no el total de jugadores, y el ancho de banda será
+  el mayor coste.
+
 ---
 
 ## 15. Interfaz

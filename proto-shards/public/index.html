@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>SpaceMMO — prototipo de shards</title>
+<style>
+:root{--bg:#05070d;--fg:#cfe8ff;--acc:#4fd1ff;--panel:#0b1220e6;--line:#1d3550}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.35 system-ui,sans-serif;overflow:hidden;touch-action:none;user-select:none}
+#stage{position:fixed;inset:0}
+.bar{position:fixed;left:8px;right:8px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 8px}
+#top{top:8px;font-variant-numeric:tabular-nums}
+#top b{color:var(--acc);font-weight:600}
+#bottom{bottom:8px;display:flex;flex-wrap:wrap;gap:6px}
+button{background:#12233a;color:var(--fg);border:1px solid #2a4a6e;border-radius:6px;padding:9px 11px;font:inherit;min-width:44px}
+button:active{background:var(--acc);color:#001}
+#jumps{position:fixed;left:8px;right:8px;bottom:60px;display:none;flex-wrap:wrap;gap:6px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px}
+#jumps.open{display:flex}
+#msg{position:fixed;left:50%;top:45%;transform:translate(-50%,-50%);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 14px;display:none}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="top" class="bar">conectando…</div>
+<div id="jumps"></div>
+<div id="bottom" class="bar">
+  <button id="jumpBtn">Saltar</button>
+  <button id="zin">+</button>
+  <button id="zout">−</button>
+  <button id="botsAdd">+100 bots</button>
+  <button id="botsDel">−100 bots</button>
+</div>
+<div id="msg"></div>
+<script src="https://cdn.jsdelivr.net/npm/pixi.js@8/dist/pixi.min.js"></script>
+<script src="protocol.js"></script>
+<script>
+(async () => {
+  const P = window.Proto;
+  const $ = id => document.getElementById(id);
+  const msgEl = $("msg");
+  const say = (t, ms = 1500) => { msgEl.textContent = t; msgEl.style.display = "block"; clearTimeout(say.t); if (ms) say.t = setTimeout(() => msgEl.style.display = "none", ms); };
+
+  // --- Pixi ---------------------------------------------------------------
+  const app = new PIXI.Application();
+  await app.init({ resizeTo: window, background: 0x05070d, antialias: false,
+    resolution: Math.min(window.devicePixelRatio || 1, 2), autoDensity: true });
+  $("stage").appendChild(app.canvas);
+
+  const PAL = [
+    { hull: 0x1b6e8f, light: 0x4fd1ff, dark: 0x0b2c40 },  // otros jugadores
+    { hull: 0x9c3c1a, light: 0xff7a3d, dark: 0x3a1408 },  // facción 1
+    { hull: 0x5a3d9c, light: 0xb58cff, dark: 0x231447 },  // facción 2
+    { hull: 0x6c7a89, light: 0xd9e2ea, dark: 0x2a313a },  // facción 3
+    { hull: 0x2f9c5a, light: 0x8dffb5, dark: 0x0e3a20 },  // tu nave
+  ];
+  function shipTexture(pal, seed) {
+    const W = 12, H = 14, cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    const cx = cv.getContext("2d");
+    let s = seed >>> 0;
+    const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+    const g = Array.from({ length: H }, () => Array(W).fill(0));
+    for (let y = 1; y < H - 3; y++) for (let x = 0; x < 6; x++) {
+      const p = (y < 4 ? 0.45 : 0.9) * (x >= 4 ? 0.6 : 1);
+      if (rnd() < p) { const v = (x === 5 || y === 1) ? 2 : (rnd() < 0.25 ? 3 : 1); g[y][x] = v; g[y][W - 1 - x] = v; }
+    }
+    g[H - 2][5] = 4; g[H - 2][6] = 4;
+    const col = { 1: pal.hull, 2: pal.light, 3: pal.dark, 4: 0xffd27a };
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      if (!g[y][x]) continue;
+      cx.fillStyle = "#" + col[g[y][x]].toString(16).padStart(6, "0");
+      cx.fillRect(x, y, 1, 1);
+    }
+    const t = PIXI.Texture.from(cv);
+    t.source.scaleMode = "nearest";
+    return t;
+  }
+  const TEX = PAL.map((p, i) => shipTexture(p, 1000 + i * 37));
+
+  const world = new PIXI.Container();
+  app.stage.addChild(world);
+  const bg = new PIXI.Graphics();
+  const gatesLayer = new PIXI.Container();
+  const shipsLayer = new PIXI.Container();
+  const marker = new PIXI.Graphics();
+  world.addChild(bg, gatesLayer, marker, shipsLayer);
+
+  function drawBackground(W) {
+    bg.clear();
+    let s = 7;
+    const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+    for (let i = 0; i < 1500; i++) bg.rect(rnd() * W, rnd() * W, 6, 6);
+    bg.fill(0x33465e);
+    for (let v = 0; v <= W; v += 3000) { bg.moveTo(v, 0).lineTo(v, W); bg.moveTo(0, v).lineTo(W, v); }
+    bg.stroke({ width: 4, color: 0x10213a });
+    bg.rect(0, 0, W, W).stroke({ width: 20, color: 0x2a4a6e });
+  }
+
+  // --- Estado de red ------------------------------------------------------
+  let ws = null, myId = 0, system = +(new URLSearchParams(location.search).get("system") || 0);
+  let gates = [], worldSize = P.WORLD, allowBots = true;
+  const ents = new Map(); // id -> { sp, samples:[{t,x,y,r}] }
+  let offset = null;      // tiempo de servidor estimado - performance.now()
+  let bytesIn = 0, kbps = 0, pingMs = 0, srv = {}, shardInfo = "";
+  const TICK_MS = 1000 / P.TICK_HZ;
+
+  function clearWorld() {
+    for (const e of ents.values()) e.sp.destroy();
+    ents.clear();
+    gatesLayer.removeChildren().forEach(c => c.destroy());
+    offset = null;
+    marker.clear();
+  }
+
+  function drawGates() {
+    for (const g of gates) {
+      const ring = new PIXI.Graphics().circle(0, 0, 260).stroke({ width: 18, color: 0xffd27a, alpha: 0.8 });
+      ring.position.set(g.x, g.y);
+      const label = new PIXI.Text({ text: `→ Sistema ${g.to} (shard ${g.shard + 1})`,
+        style: { fill: 0xffd27a, fontSize: 120, fontFamily: "system-ui" } });
+      label.anchor.set(0.5, 0);
+      label.position.set(g.x, g.y + 300);
+      gatesLayer.addChild(ring, label);
+    }
+  }
+
+  function connect(baseUrl, sys, from = -1) {
+    if (ws) { ws.onclose = null; ws.close(); }
+    clearWorld();
+    system = sys;
+    history.replaceState(null, "", `?system=${sys}`);
+    const url = baseUrl.replace(/^http/, "ws") + `/ws?system=${sys}` + (from >= 0 ? `&from=${from}` : "");
+    say(`Conectando al sistema ${sys}…`, 0);
+    ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = ev => {
+      if (typeof ev.data !== "string") { bytesIn += ev.data.byteLength; onSnapshot(ev.data); return; }
+      bytesIn += ev.data.length;
+      const m = JSON.parse(ev.data);
+      if (m.t === "welcome") {
+        myId = m.id; gates = m.gates; worldSize = m.world; allowBots = m.allowBots;
+        shardInfo = `shard ${m.shard + 1}/${m.shards}`;
+        drawBackground(worldSize); drawGates(); buildJumpMenu();
+        say(`Sistema ${m.system} — ${shardInfo}`);
+      } else if (m.t === "redirect") {
+        connect(m.url, m.system);
+      } else if (m.t === "jump") {
+        connect(m.url, m.system, m.from);
+      } else if (m.t === "stats") {
+        srv = m;
+      } else if (m.t === "pong") {
+        pingMs = Math.round(performance.now() - m.c);
+      }
+    };
+    ws.onclose = () => { say("Conexión perdida, reintentando…", 0); setTimeout(() => connect(location.origin, system), 2000); };
+  }
+
+  function onSnapshot(buf) {
+    const now = performance.now();
+    let tick = -1;
+    const seen = [];
+    tick = P.decodeSnapshot(buf, (id, x, y, r, flags) => seen.push(id, x, y, r, flags));
+    if (tick < 0) return;
+    const t = tick * TICK_MS;
+    // El menor retraso observado manda: offset sube rápido y baja despacio.
+    const off = t - now;
+    offset = offset === null || off > offset ? off : offset + (off - offset) * 0.02;
+    for (let i = 0; i < seen.length; i += 5) {
+      const id = seen[i];
+      let e = ents.get(id);
+      if (!e) {
+        const flags = seen[i + 4], kind = flags & 3, fac = (flags >> 2) & 7;
+        const tex = id === myId ? TEX[4] : kind === 0 ? TEX[0] : TEX[Math.min(3, Math.max(1, fac))];
+        const sp = new PIXI.Sprite(tex);
+        sp.anchor.set(0.5); sp.scale.set(3);
+        shipsLayer.addChild(sp);
+        e = { sp, samples: [] };
+        ents.set(id, e);
+      }
+      const s = e.samples;
+      if (s.length && s[s.length - 1].t >= t) continue;
+      s.push({ t, x: seen[i + 1], y: seen[i + 2], r: seen[i + 3] });
+      if (s.length > 4) s.shift();
+    }
+  }
+
+  // Interpolación: cada nave se dibuja un poco en el pasado, entre dos
+  // muestras reales. Las lejanas llegan menos veces, así que su retraso
+  // se adapta al espacio entre sus muestras.
+  function lerpAngle(a, b, k) { let d = b - a; d = Math.atan2(Math.sin(d), Math.cos(d)); return a + d * k; }
+  function renderEntities() {
+    if (offset === null) return;
+    const serverNow = performance.now() + offset;
+    for (const [id, e] of ents) {
+      const s = e.samples, last = s[s.length - 1];
+      if (serverNow - last.t > 1500) { e.sp.destroy(); ents.delete(id); continue; }
+      if (s.length < 2) { e.sp.position.set(last.x, last.y); e.sp.rotation = last.r + Math.PI / 2; continue; }
+      const span = last.t - s[s.length - 2].t;
+      const rt = serverNow - Math.max(120, span * 1.3);
+      let a = s[0], b = s[1];
+      for (let i = 1; i < s.length; i++) { a = s[i - 1]; b = s[i]; if (b.t >= rt) break; }
+      const k = Math.max(0, Math.min(1, (rt - a.t) / ((b.t - a.t) || 1)));
+      e.sp.position.set(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k);
+      e.sp.rotation = lerpAngle(a.r, b.r, k) + Math.PI / 2;
+    }
+  }
+
+  // --- Cámara e input -----------------------------------------------------
+  let zoom = 0.25;
+  const cam = { x: worldSize / 2, y: worldSize / 2 };
+  function setZoom(z) { zoom = Math.min(1.5, Math.max(0.03, z)); }
+  $("zin").onclick = () => setZoom(zoom * 1.3);
+  $("zout").onclick = () => setZoom(zoom / 1.3);
+  app.canvas.addEventListener("wheel", e => { e.preventDefault(); setZoom(zoom * (e.deltaY < 0 ? 1.1 : 0.9)); }, { passive: false });
+
+  // Tocar el espacio = volar hacia ahí (estilo EVE).
+  app.stage.eventMode = "static";
+  app.stage.hitArea = app.screen;
+  app.stage.on("pointertap", e => {
+    if (!ws || ws.readyState !== 1) return;
+    const wx = (e.global.x - world.x) / zoom, wy = (e.global.y - world.y) / zoom;
+    ws.send(P.encodeInput(wx, wy));
+    marker.clear().circle(wx, wy, 60).stroke({ width: 10, color: 0x8dffb5, alpha: 0.9 });
+    $("jumps").classList.remove("open");
+  });
+
+  function buildJumpMenu() {
+    const box = $("jumps");
+    box.innerHTML = "";
+    for (const g of gates) {
+      const b = document.createElement("button");
+      b.textContent = `Sistema ${g.to} · shard ${g.shard + 1}`;
+      b.onclick = () => { ws.send(JSON.stringify({ t: "jump", system: g.to })); box.classList.remove("open"); say(`Saltando al sistema ${g.to}…`, 0); };
+      box.appendChild(b);
+    }
+  }
+  $("jumpBtn").onclick = () => $("jumps").classList.toggle("open");
+  $("botsAdd").onclick = () => allowBots ? ws.send(JSON.stringify({ t: "bots", n: 100 })) : say("Bots desactivados en este servidor");
+  $("botsDel").onclick = () => allowBots && ws.send(JSON.stringify({ t: "bots", n: -100 }));
+
+  // --- Bucle --------------------------------------------------------------
+  let fpsFrames = 0, fpsAcc = 0, fps = 0;
+  app.ticker.add(t => {
+    renderEntities();
+    const me = ents.get(myId);
+    if (me) { cam.x += (me.sp.x - cam.x) * 0.15; cam.y += (me.sp.y - cam.y) * 0.15; }
+    world.scale.set(zoom);
+    world.x = app.screen.width / 2 - cam.x * zoom;
+    world.y = app.screen.height / 2 - cam.y * zoom;
+    fpsFrames++; fpsAcc += t.deltaMS;
+    if (fpsAcc >= 500) { fps = Math.round(fpsFrames * 1000 / fpsAcc); fpsFrames = 0; fpsAcc = 0; }
+  });
+
+  setInterval(() => {
+    kbps = bytesIn / 1024; bytesIn = 0;
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "ping", c: performance.now() }));
+    $("top").innerHTML =
+      `<b>Sistema ${system}</b> · ${shardInfo} · ${fps} fps · ping ${pingMs} ms · ${kbps.toFixed(1)} KB/s<br>` +
+      `${ents.size} naves a la vista · ${srv.players ?? 0} jugadores · ${srv.bots ?? 0} bots · ` +
+      `tick servidor ${srv.tickMs ?? 0} ms (máx ${srv.tickMax ?? 0}) · envío ${srv.near ?? 0}/${srv.far ?? 0} Hz`;
+  }, 1000);
+
+  // Pregunta a cualquier shard dónde vive el sistema y conecta allí.
+  try {
+    const r = await (await fetch(`${location.origin}/route?system=${system}`)).json();
+    connect(r.url || location.origin, r.system ?? system);
+  } catch {
+    connect(location.origin, system);
+  }
+})();
+</script>
+</body>
+</html>

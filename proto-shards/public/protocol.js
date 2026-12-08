@@ -5,19 +5,22 @@
 // Cliente -> servidor
 //   INPUT (7 bytes): u8 tipo=1 | u16 destinoX | u16 destinoY | u16 nº de orden
 //
-// Servidor -> cliente — SNAPSHOT v2 (tipo 21)
-//   u8 tipo=21 | u32 tick | u16 nBajas | nBajas × u16 id
+// Servidor -> cliente — SNAPSHOT v3 (tipo 22)
+//   u8 tipo=22 | u32 tick | u16 nBajas | nBajas × u16 id
 //   u16 nCeldas | por celda: u16 índiceCelda | u16 n | n × entidad
 //
-//   entidad (6 bytes, 7 si lleva flags):
+//   entidad (8 bytes, 9 si lleva flags):
 //     u16 id         bit 15 = 1 si detrás va el byte de flags
 //     u24 posición   x e y relativas a la esquina de la celda, 12 bits cada
 //                    una (x en los 12 bits bajos), en pasos de CELL/4096
 //     u8  rumbo      0..255 = 0..2π
+//     i8  vx, i8 vy  velocidad en pasos de 2 u/s
 //     [u8 flags]     bits 0-1 tipo (0 jugador, 1 bot) | bits 2-4 facción
 //
-//   Solo viajan las naves que han cambiado desde el envío anterior, más
-//   cada nave una vez por segundo aunque esté quieta (fotograma clave, con
+//   Estima por rumbo ("dead reckoning"): el cliente mueve cada nave con su
+//   última velocidad conocida, y el servidor solo la reenvía cuando se
+//   aparta de esa estima (posición, velocidad o rumbo), más una vez por
+//   segundo aunque vaya recta o esté quieta (fotograma clave, con
 //   flags). Las bajas (naves que se van o saltan) llegan en su lista.
 //
 //   Al final, solo para quien lo recibe, el estado exacto de SU nave
@@ -27,7 +30,8 @@
 (function (root) {
   const P = {
     INPUT: 1,
-    SNAP: 21,
+    SNAP: 22,
+    VSTEP: 2,
     WORLD: 30000,
     TICK_HZ: 20,
     CELL: 500,
@@ -47,7 +51,7 @@
       return b;
     },
 
-    // fn(id, x, y, rumboRad, flags|-1) por cada nave; gone(id) por cada baja;
+    // fn(id, x, y, rumboRad, flags|-1, vx, vy) por cada nave; gone(id) por cada baja;
     // own({ack, x, y, vx, vy, rot, tx, ty}) con el estado exacto de tu nave.
     // Devuelve el tick, o -1 si no es un snapshot.
     decodeSnapshot(data, fn, gone, own) {
@@ -70,10 +74,11 @@
           const raw = v.getUint16(o, true);
           const xy = v.getUint8(o + 2) | (v.getUint8(o + 3) << 8) | (v.getUint8(o + 4) << 16);
           const rot = v.getUint8(o + 5) / 256 * Math.PI * 2;
-          o += 6;
+          const vx = v.getInt8(o + 6) * P.VSTEP, vy = v.getInt8(o + 7) * P.VSTEP;
+          o += 8;
           let flags = -1;
           if (raw & P.FLAG_BIT) { flags = v.getUint8(o); o += 1; }
-          fn(raw & 0x7fff, ox + (xy & 4095) * P.QSTEP, oy + (xy >>> 12) * P.QSTEP, rot, flags);
+          fn(raw & 0x7fff, ox + (xy & 4095) * P.QSTEP, oy + (xy >>> 12) * P.QSTEP, rot, flags, vx, vy);
         }
       }
       if (own && v.byteLength - o >= P.OWN_BYTES) {

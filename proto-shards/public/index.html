@@ -172,9 +172,8 @@ button:active{background:var(--acc);color:#001}
 
   function onSnapshot(buf) {
     const now = performance.now();
-    let tick = -1;
     const seen = [];
-    tick = P.decodeSnapshot(buf, (id, x, y, r, flags) => seen.push(id, x, y, r, flags), id => {
+    const tick = P.decodeSnapshot(buf, (id, x, y, r, flags, vx, vy) => seen.push(id, x, y, r, flags, vx, vy), id => {
       const e = ents.get(id);
       if (e) { e.sp.destroy(); ents.delete(id); }
     }, onOwnState);
@@ -183,57 +182,54 @@ button:active{background:var(--acc);color:#001}
     // El menor retraso observado manda: offset sube rápido y baja despacio.
     const off = t - now;
     offset = offset === null || off > offset ? off : offset + (off - offset) * 0.02;
-    for (let i = 0; i < seen.length; i += 5) {
+    const rt = now + offset;
+    for (let i = 0; i < seen.length; i += 7) {
       const id = seen[i];
       if (id === myId) continue; // tu nave va por la predicción local
+      const x = seen[i + 1], y = seen[i + 2], r = seen[i + 3], flags = seen[i + 4], vx = seen[i + 5], vy = seen[i + 6];
       let e = ents.get(id);
-      const flags = seen[i + 4];
       if (!e) {
         const sp = new PIXI.Sprite(texFor(id, flags));
         sp.anchor.set(0.5); sp.scale.set(3);
+        sp.position.set(x, y); sp.rotation = r + Math.PI / 2;
         shipsLayer.addChild(sp);
-        e = { sp, samples: [], flags };
+        e = { sp, flags, t, x, y, vx, vy, r, ex: 0, ey: 0, vr: r, seen: t };
         ents.set(id, e);
-      } else if (flags >= 0 && e.flags !== flags) {
-        e.flags = flags;
-        e.sp.texture = texFor(id, flags);
+        continue;
       }
-      const s = e.samples;
-      if (s.length && s[s.length - 1].t >= t) continue;
-      // Intervalo medio entre muestras de esta nave: fija su retraso.
-      if (s.length) {
-        const dtS = t - s[s.length - 1].t;
-        if (dtS > 0 && dtS < 600) e.iv = e.iv ? e.iv * 0.85 + dtS * 0.15 : dtS;
-      }
-      s.push({ t, x: seen[i + 1], y: seen[i + 2], r: seen[i + 3] });
-      if (s.length > 4) s.shift();
+      if (flags >= 0 && e.flags !== flags) { e.flags = flags; e.sp.texture = texFor(id, flags); }
+      if (t < e.t) continue;
+      // Dónde se ve ahora y dónde estaría según el estado nuevo: la
+      // diferencia se guarda como error y se absorbe poco a poco.
+      const dtOld = Math.min(1.2, (rt - e.t) / 1000), dtNew = Math.min(1.2, (rt - t) / 1000);
+      const shownX = e.x + e.vx * dtOld + e.ex, shownY = e.y + e.vy * dtOld + e.ey;
+      const nx = x + vx * dtNew, ny = y + vy * dtNew;
+      e.ex = shownX - nx; e.ey = shownY - ny;
+      if (e.ex * e.ex + e.ey * e.ey > 250 * 250) { e.ex = 0; e.ey = 0; }
+      Object.assign(e, { t, x, y, vx, vy, r, seen: t });
     }
   }
 
-  // Interpolación: cada nave se dibuja un poco en el pasado, entre dos
-  // muestras reales. El retraso de cada nave es estable (el doble de su
-  // intervalo medio entre muestras), no el último intervalo: los envíos
-  // alternan 50 y 100 ms y eso hacía saltar el punto de dibujo.
+  // Estima por rumbo: cada nave se mueve con su última velocidad conocida.
+  // Cuando llega un estado nuevo, el salto entre lo que se veía y lo nuevo
+  // se reparte en ~120 ms en lugar de aparecer de golpe.
   function lerpAngle(a, b, k) { let d = b - a; d = Math.atan2(Math.sin(d), Math.cos(d)); return a + d * k; }
+  let lastRender = performance.now();
   function renderEntities() {
+    const now = performance.now();
+    const dtMs = Math.min(100, now - lastRender);
+    lastRender = now;
     if (offset === null) return;
-    const serverNow = performance.now() + offset;
+    const rt = now + offset;
+    const fPos = 1 - Math.exp(-dtMs / 120), fRot = 1 - Math.exp(-dtMs / 80);
     for (const [id, e] of ents) {
-      const s = e.samples, last = s[s.length - 1];
-      // Las naves quietas solo llegan una vez por segundo: margen de 2,5 s.
-      if (serverNow - last.t > 2500) { e.sp.destroy(); ents.delete(id); continue; }
-      if (s.length < 2) { e.sp.position.set(last.x, last.y); e.sp.rotation = last.r + Math.PI / 2; continue; }
-      const delay = Math.min(600, Math.max(100, (e.iv || 70) * 2));
-      const rt = serverNow - delay;
-      let a = s[0], b = s[1];
-      for (let i = 1; i < s.length; i++) { a = s[i - 1]; b = s[i]; if (b.t >= rt) break; }
-      const seg = (b.t - a.t) || 1;
-      // Si la muestra siguiente se retrasa, sigue un poco la trayectoria
-      // (máx. 150 ms) en vez de pararse y dar un salto al llegar.
-      const kMax = seg < 600 ? 1 + 150 / seg : 1;
-      const k = Math.max(0, Math.min(kMax, (rt - a.t) / seg));
-      e.sp.position.set(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k);
-      e.sp.rotation = lerpAngle(a.r, b.r, k) + Math.PI / 2;
+      // Hasta las naves quietas llegan una vez por segundo: margen de 2,5 s.
+      if (rt - e.seen > 2500) { e.sp.destroy(); ents.delete(id); continue; }
+      const dt = Math.min(1.2, Math.max(0, (rt - e.t) / 1000));
+      e.ex -= e.ex * fPos; e.ey -= e.ey * fPos;
+      e.sp.position.set(e.x + e.vx * dt + e.ex, e.y + e.vy * dt + e.ey);
+      e.vr = lerpAngle(e.vr, e.r, fRot);
+      e.sp.rotation = e.vr + Math.PI / 2;
     }
   }
 

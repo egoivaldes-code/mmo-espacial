@@ -3194,9 +3194,18 @@ despliega ningún workflow. Detalle completo y cifras en
     los shards, un solo uso, 30 s, ligado al sistema de destino). Sin
     Redis ni base de datos en el salto; el guardado duradero en Supabase
     (7.1) sigue aparte.
-- El ancho de banda sigue siendo el mayor coste (unos 6 KB/s por jugador
-  repartido). Siguiente palanca: velocidad en el snapshot y extrapolación
-  en el cliente para bajar el ritmo de envío.
+- **v0.3 — velocidad y estima por rumbo:** cada nave viaja con su
+  velocidad, el cliente la extrapola y el servidor solo la reenvía cuando
+  se aparta de esa estima. Por sí solo no ahorra (en la prueba las naves
+  maniobran todo el rato y cada una pesa 8 bytes en vez de 6), pero
+  permite **bajar la tabla de `patchRate` de 5.4 a la mitad** (8/8, 6/3,
+  5/2 y 4/2 Hz) y aun así verse más suave que la tabla original sin
+  velocidad. Batalla de 1000: 30 → 22 KB/s por jugador; repartido:
+  6 → 4,5 KB/s.
+- **Propuesta para el juego:** cuando se construya el AoI en `ChunkRoom`,
+  partir de esta tabla a mitad de ritmo con velocidad, no de la original
+  de 5.4. Sigue pendiente la excepción de 5.4 (quien te ataca, a ritmo
+  completo).
 
 ---
 

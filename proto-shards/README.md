@@ -1,4 +1,4 @@
-# Prototipo de shards (v0.2.1)
+# Prototipo de shards (v0.3.0)
 
 Servidor de prueba para ver cómo escala SpaceMMO cuando el universo se
 reparte entre varios procesos. **No toca el juego**: vive aparte en
@@ -34,9 +34,18 @@ solos desde la rama `proto-shards`.
   anterior, más cada nave una vez por segundo aunque esté quieta
   (fotograma clave). Las naves que se van o saltan llegan en una lista de
   bajas.
-- **6 bytes por nave** (7 en el fotograma clave, que lleva tipo y facción):
-  id, posición relativa a la celda en 12+12 bits y rumbo. Formato en
-  `public/protocol.js`. Antes eran 8 bytes.
+- **Velocidad en el snapshot y estima por rumbo (v0.3).** Cada nave viaja
+  con su velocidad y el cliente la mueve solo con ella. El servidor solo la
+  reenvía cuando la nave real se aparta de esa estima más de 3 u, cambia de
+  velocidad más de 4 u/s o gira más de 2 pasos (unos 3°), más el
+  fotograma clave de cada segundo. Cuando llega un estado nuevo, el salto
+  entre lo que se veía y lo nuevo se reparte en ~120 ms.
+- **Mitad de ritmo de envío (v0.3).** Gracias a lo anterior, la tabla de
+  5.4 va a la mitad: 8/8, 6/3, 5/2 y 4/2 Hz (cercano/lejano) según
+  ocupación. Ajustable con `RATE_SCALE`.
+- **8 bytes por nave** (9 en el fotograma clave, que lleva tipo y facción):
+  id, posición relativa a la celda en 12+12 bits, rumbo y velocidad en
+  pasos de 2 u/s. Formato en `public/protocol.js`.
 - **Predicción local de tu nave** (5.8 del diseño): el visor simula tu
   nave con la misma física y el mismo paso que el servidor. Cada snapshot
   trae el estado exacto de tu nave y la última orden procesada; la
@@ -75,6 +84,8 @@ Con `PARKED=0.6` delante, el 60 % de los bots se queda quieto.
 | `HANDOFF_SECRET` | Secreto para firmar los tokens de salto. **El mismo en todos los shards.** Sin él se usa uno de pruebas |
 | `SEED_BOTS` | Bots al arrancar, p. ej. `0:500,1:300` |
 | `PARKED` | Fracción de bots que se quedan quietos (0 a 1) |
+| `RATE_SCALE` | Multiplica la tabla de ritmos de envío (0,1 a 1) |
+| `DR_POS`, `DR_VEL`, `DR_ROT` | Umbrales de la estima por rumbo (3 u, 4 u/s, 2 pasos) |
 | `ALLOW_BOTS` | `0` para que los clientes no puedan añadir bots |
 
 En Render, cada shard es un servicio web aparte (`node shard.js` dentro de
@@ -96,6 +107,32 @@ comparar versiones, no un techo definitivo. El presupuesto de un tick a
 | 300 jugadores + 3000 bots, 60 % quietos | 2,4–3,2 ms (11) | 1,1 ms (4) | 21 KB/s | **12,5 KB/s** |
 | 2000 jugadores en 8 sistemas, con saltos | 1,5–2 ms | — | 6–8 KB/s | 6 KB/s |
 
+### v0.3: velocidad y mitad de ritmo
+
+| Escenario | v0.2 por jugador | v0.3 a ritmo completo | v0.3 a mitad de ritmo (por defecto) |
+|---|---|---|---|
+| 1000 jugadores en una batalla | 30 KB/s | 35 KB/s | **22 KB/s** (tick 4–5 ms) |
+| 300 jugadores + 3000 bots, 60 % quietos | 12,5 KB/s | 12,6 KB/s | **10 KB/s** |
+| 2000 jugadores en 8 sistemas, con saltos | 6 KB/s | 6,8 KB/s | **4,5 KB/s** |
+
+Suavidad de las demás naves en el visor, con 150 jugadores en el sistema
+(cambio de velocidad en pantalla entre fotogramas; menos es más suave):
+
+| Versión | Ritmo | Tirón medio | Tirón p95 | Recibido |
+|---|---|---|---|---|
+| v0.2 | 8/3 Hz | 15,5 u/s | 96 u/s | 11,6 KB/s |
+| v0.3 | 4/2 Hz | **7,2 u/s** | **33 u/s** | 8,6 KB/s |
+
+- A ritmo completo, enviar la velocidad **no ahorra**: los clientes de la
+  prueba cambian de rumbo cada 2 s y cada nave pesa 8 bytes en vez de 6.
+  Las naves que vuelan rectas sí dejan de enviarse, pero en la prueba casi
+  ninguna vuela recta mucho rato.
+- Lo que gana es **poder bajar el ritmo a la mitad sin que se note**: la
+  estima por rumbo cubre el hueco entre envíos y el resultado se ve más
+  suave que antes con el doble de envíos.
+- Con la nueva tabla, 5000 jugadores repartidos serían unos 22 MB/s,
+  alrededor de 57 TB al mes (antes, unos 78).
+
 Saltos con estado: 286 de 286 conservaron el estado en la prueba de 2000
 jugadores. Un token reutilizado, manipulado o presentado en otro sistema se
 rechaza y el jugador entra con una nave nueva.
@@ -116,10 +153,7 @@ Lo que dicen:
 
 ## Siguiente paso, por orden de impacto
 
-1. **Velocidad en el snapshot y extrapolación en el cliente**, para bajar
-   el ritmo de envío sin que se note. Es la palanca más grande que queda
-   para el ancho de banda en batallas.
-2. **Excepción de 5.4**: quien te tiene fijado o te ha disparado va siempre
+1. **Excepción de 5.4**: quien te tiene fijado o te ha disparado va siempre
    a ritmo completo.
-3. **Guardado duradero** en Supabase (7.1): el token solo cubre el salto,
+2. **Guardado duradero** en Supabase (7.1): el token solo cubre el salto,
    no un reinicio del servidor.

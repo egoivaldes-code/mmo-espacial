@@ -15,7 +15,14 @@
 //    cortan el borde de su radio (o del anillo lejano) se filtran nave a
 //    nave. Antes cada cliente recodificaba todas las naves que veía.
 //  - Solo viajan las naves que han cambiado, más un fotograma clave por
-//    nave cada segundo. 6 bytes por nave (7 en fotograma clave).
+//    nave cada segundo.
+//
+// Envío (v0.3) — estima por rumbo ("dead reckoning"):
+//  - Cada nave lleva su velocidad (8 bytes, 9 en fotograma clave). El
+//    cliente la mueve sola con esa velocidad; el servidor solo la reenvía
+//    cuando la nave real se aparta de esa estima más de DR_POS unidades,
+//    cambia de velocidad más de DR_VEL u/s o gira más de DR_ROT pasos.
+//    Una nave que vuela recta deja de enviarse casi del todo.
 
 const P = require("./public/protocol");
 
@@ -45,13 +52,31 @@ const PARKED = Math.max(0, Math.min(1, +(process.env.PARKED || 0)));
 const IDLE_DESTROY_MS = 3 * 60 * 1000; // histéresis de 5.3
 const SLOW_CLIENT_BYTES = 256 * 1024;   // si el socket va atascado, se salta un envío
 const MAX_GONE_PER_SEND = 2000;
+// Umbrales de la estima por rumbo (ver cabecera).
+const DR_POS = +(process.env.DR_POS || 3);
+const DR_VEL = +(process.env.DR_VEL || 4);
+const DR_ROT = +(process.env.DR_ROT || 2);
+// Multiplica la tabla de ritmos (1 = tal cual, 0.5 = la mitad).
+const RATE_SCALE = Math.max(0.1, Math.min(1, +(process.env.RATE_SCALE || 1)));
 
-// Tabla de 5.4: envío cercano, anillo lejano y desde qué distancia.
+// Tabla de envío: ritmo cercano, anillo lejano y desde qué distancia.
+// Es la tabla de 5.4 a la MITAD de ritmo (v0.3): con la velocidad en el
+// snapshot y la estima por rumbo, a este ritmo las naves se ven más suaves
+// que con la tabla original sin velocidad, y gastan un 25 % menos. Los
+// valores originales eran 15/15, 12/6, 10/4 y 8/3; para volver a ellos hay
+// que cambiar esta tabla.
+function baseRate(players) {
+  if (players <= 20) return { near: 8, far: 8, farFrom: Infinity };
+  if (players <= 50) return { near: 6, far: 3, farFrom: 1200 };
+  if (players <= 100) return { near: 5, far: 2, farFrom: 1200 };
+  return { near: 4, far: 2, farFrom: 900 };
+}
 function rateFor(players) {
-  if (players <= 20) return { near: 15, far: 15, farFrom: Infinity };
-  if (players <= 50) return { near: 12, far: 6, farFrom: 1200 };
-  if (players <= 100) return { near: 10, far: 4, farFrom: 1200 };
-  return { near: 8, far: 3, farFrom: 900 };
+  const r = baseRate(players);
+  if (RATE_SCALE === 1) return r;
+  const near = Math.max(2, Math.round(r.near * RATE_SCALE));
+  const far = r.farFrom === Infinity ? near : Math.max(1, Math.min(near, Math.round(r.far * RATE_SCALE)));
+  return { near, far, farFrom: r.farFrom };
 }
 
 const NAMES = ["Vega", "Orion", "Kessel", "Nyx", "Altair", "Rigel", "Sable", "Draco", "Lyra", "Corvus"];
@@ -93,11 +118,11 @@ class System {
     this.grid = Array.from({ length: CELLS }, () => []);
     this.nonEmpty = [];
     // Bloques codificados por celda: cercano y lejano.
-    this.nearArena = Buffer.allocUnsafe(MAX_ID * 7);
-    this.farArena = Buffer.allocUnsafe(MAX_ID * 7);
+    this.nearArena = Buffer.allocUnsafe(MAX_ID * 9);
+    this.farArena = Buffer.allocUnsafe(MAX_ID * 9);
     this.nOff = new Int32Array(CELLS); this.nLen = new Int32Array(CELLS); this.nCnt = new Int32Array(CELLS);
     this.fOff = new Int32Array(CELLS); this.fLen = new Int32Array(CELLS); this.fCnt = new Int32Array(CELLS);
-    this.scratch = Buffer.allocUnsafe(MAX_ID * 7 + CELLS * 4 + MAX_GONE_PER_SEND * 2 + 64);
+    this.scratch = Buffer.allocUnsafe(MAX_ID * 9 + CELLS * 4 + MAX_GONE_PER_SEND * 2 + 64);
 
     // Puntos de batalla: los bots se concentran ahí para tener zonas densas.
     this.battlePoints = [
@@ -124,7 +149,10 @@ class System {
       id: this.allocId(), kind, faction,
       x, y, vx: 0, vy: 0, rot: Math.random() * Math.PI * 2,
       tx: x, ty: y, retarget: 0, battle: 0, parked: false,
-      cell: 0, lastN: -1, lastF: -1, selN: false, keyN: false, selF: false, keyF: false, xy: 0, rb: 0,
+      cell: 0, selN: false, keyN: false, selF: false, keyF: false, xy: 0, rb: 0, qvx: 0, qvy: 0,
+      // Último estado enviado en cada flujo: lo que el cliente está extrapolando.
+      nT: -1, nX: 0, nY: 0, nVX: 0, nVY: 0, nRB: 0,
+      fT: -1, fX: 0, fY: 0, fVX: 0, fVY: 0, fRB: 0,
     };
     this.ships.push(s);
     this.byId.set(s.id, s);
@@ -325,7 +353,8 @@ class System {
   // Fotograma clave: cada nave una vez por segundo en cada flujo.
   encodeCells(nearKeyEvery, farRound, farKeyEvery) {
     const round = this.sendCount, farRoundN = this.farCount;
-    const QS = P.QSTEP;
+    const QS = P.QSTEP, VS = P.VSTEP;
+    const t = this.tick / TICK_HZ;
     for (const s of this.ships) {
       const ci = s.cell;
       const ox = (ci % GRID) * CELL, oy = ((ci / GRID) | 0) * CELL;
@@ -333,14 +362,18 @@ class System {
       const qy = Math.min(4095, ((s.y - oy) / QS) | 0);
       s.xy = qx | (qy << 12);
       s.rb = rotByte(s.rot);
-      const key = (ci * 16777216 + s.xy) * 256 + s.rb;
+      s.qvx = Math.max(-127, Math.min(127, Math.round(s.vx / VS)));
+      s.qvy = Math.max(-127, Math.min(127, Math.round(s.vy / VS)));
+      // Lo que recibirá el cliente, ya cuantizado: contra esto se compara.
+      const X = ox + qx * QS, Y = oy + qy * QS, VX = s.qvx * VS, VY = s.qvy * VS;
+
       s.keyN = (round + s.id) % nearKeyEvery === 0;
-      s.selN = s.keyN || key !== s.lastN;
-      s.lastN = key;
+      s.selN = s.keyN || drifted(s.nT, s.nX, s.nY, s.nVX, s.nVY, s.nRB, t, X, Y, VX, VY, s.rb);
+      if (s.selN) { s.nT = t; s.nX = X; s.nY = Y; s.nVX = VX; s.nVY = VY; s.nRB = s.rb; }
       if (farRound) {
         s.keyF = (farRoundN + s.id) % farKeyEvery === 0;
-        s.selF = s.keyF || key !== s.lastF;
-        s.lastF = key;
+        s.selF = s.keyF || drifted(s.fT, s.fX, s.fY, s.fVX, s.fVY, s.fRB, t, X, Y, VX, VY, s.rb);
+        if (s.selF) { s.fT = t; s.fX = X; s.fY = Y; s.fVX = VX; s.fVY = VY; s.fRB = s.rb; }
       }
     }
     let no = 0, fo = 0;
@@ -500,7 +533,18 @@ class System {
   }
 }
 
-// 6 bytes por nave, 7 si es fotograma clave (lleva flags).
+// ¿Se ha apartado la nave de lo que el cliente está extrapolando?
+function drifted(rt, rx, ry, rvx, rvy, rrb, t, X, Y, VX, VY, rb) {
+  if (rt < 0) return true;
+  const dt = t - rt;
+  const ex = X - (rx + rvx * dt), ey = Y - (ry + rvy * dt);
+  if (ex * ex + ey * ey > DR_POS * DR_POS) return true;
+  if (Math.abs(VX - rvx) > DR_VEL || Math.abs(VY - rvy) > DR_VEL) return true;
+  const dr = Math.abs(rb - rrb);
+  return Math.min(dr, 256 - dr) >= DR_ROT;
+}
+
+// 8 bytes por nave, 9 si es fotograma clave (lleva flags).
 function writeEnt(buf, o, s, key) {
   const id = s.id, xy = s.xy;
   buf[o] = id & 255;
@@ -509,8 +553,10 @@ function writeEnt(buf, o, s, key) {
   buf[o + 3] = (xy >> 8) & 255;
   buf[o + 4] = (xy >> 16) & 255;
   buf[o + 5] = s.rb;
-  if (key) { buf[o + 6] = (s.kind & 3) | ((s.faction & 7) << 2); return o + 7; }
-  return o + 6;
+  buf[o + 6] = s.qvx & 255;
+  buf[o + 7] = s.qvy & 255;
+  if (key) { buf[o + 8] = (s.kind & 3) | ((s.faction & 7) << 2); return o + 9; }
+  return o + 8;
 }
 
 module.exports = { System, rateFor, WORLD, BOTS_MAX };

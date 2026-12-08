@@ -16,6 +16,7 @@
 //   ALLOW_BOTS  "0" para que los clientes no puedan añadir bots
 
 const http = require("http");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { WebSocketServer } = require("ws");
@@ -26,6 +27,50 @@ const SHARD_ID = +process.env.SHARD_ID || 0;
 const SHARDS = (process.env.SHARDS || `http://localhost:${PORT}`)
   .split(",").map(s => s.trim().replace(/\/$/, "")).filter(Boolean);
 const ALLOW_BOTS = process.env.ALLOW_BOTS !== "0";
+const HANDOFF_SECRET = process.env.HANDOFF_SECRET || "solo-para-pruebas-locales";
+if (!process.env.HANDOFF_SECRET) console.warn("AVISO: sin HANDOFF_SECRET, se usa uno de pruebas");
+
+// --- Token de salto -------------------------------------------------------
+// El estado de la nave viaja con el cliente, firmado con un secreto que
+// solo conocen los shards. El shard de destino comprueba la firma, que el
+// token es para ESE sistema, que no ha caducado y que no se ha usado ya.
+// Así no hace falta Redis ni base de datos en el salto; el guardado
+// duradero (Supabase, 7.1) sigue siendo aparte y periódico.
+const TOKEN_TTL_MS = 30000;
+const usedTokens = new Map(); // jti -> caducidad
+setInterval(() => { const now = Date.now(); for (const [j, e] of usedTokens) if (e < now) usedTokens.delete(j); }, 10000);
+
+function signToken(payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const mac = crypto.createHmac("sha256", HANDOFF_SECRET).update(body).digest("base64url");
+  return `${body}.${mac}`;
+}
+
+function verifyToken(token, system) {
+  if (typeof token !== "string" || token.length > 2048) return null;
+  const [body, mac] = token.split(".");
+  if (!body || !mac) return null;
+  const expected = crypto.createHmac("sha256", HANDOFF_SECRET).update(body).digest();
+  let given;
+  try { given = Buffer.from(mac, "base64url"); } catch { return null; }
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
+  let p;
+  try { p = JSON.parse(Buffer.from(body, "base64url").toString()); } catch { return null; }
+  if (p.sys !== system || typeof p.exp !== "number" || p.exp < Date.now()) return null;
+  if (usedTokens.has(p.jti)) return null;
+  usedTokens.set(p.jti, p.exp);
+  const num = (v, lo, hi) => (typeof v === "number" && isFinite(v) ? Math.max(lo, Math.min(hi, v)) : lo);
+  return {
+    from: Number.isInteger(p.from) ? p.from : -1,
+    name: String(p.name || "Piloto").slice(0, 24),
+    structure: num(p.structure, 0, 100000),
+    shield: num(p.shield, 0, 100000),
+    cargo: num(p.cargo, 0, 1e9),
+    jumps: num(p.jumps, 0, 1e9) | 0,
+    vx: num(p.vx, -300, 300),
+    vy: num(p.vy, -300, 300),
+  };
+}
 
 // --- Universo: rejilla de 8×8 sistemas, puertas a los 4 vecinos ----------
 const SIDE = 8;
@@ -143,8 +188,10 @@ wss.on("connection", (ws, req) => {
     return;
   }
 
+  // Si trae token de salto válido, la nave conserva su estado.
+  const state = url.searchParams.has("t") ? verifyToken(url.searchParams.get("t"), sysId) : null;
   const sys = getSystem(sysId);
-  const c = sys.join(ws, from);
+  const c = sys.join(ws, state ? state.from : from, state);
   ws.send(JSON.stringify({
     t: "welcome",
     id: c.ship.id,
@@ -155,6 +202,8 @@ wss.on("connection", (ws, req) => {
     side: SIDE,
     gates: universe.gates(sysId),
     allowBots: ALLOW_BOTS,
+    pilot: c.ship.pilot,
+    handoff: state ? "ok" : (url.searchParams.has("t") ? "rechazado" : "nuevo"),
   }));
 
   ws.on("message", (data, isBinary) => {
@@ -169,9 +218,11 @@ wss.on("connection", (ws, req) => {
     } else if (m.t === "jump") {
       const to = +m.system;
       if (!universe.neighbors(sysId).includes(to)) return;
-      // Prototipo: el estado de la nave no viaja. En el juego real se
-      // guardaría en Supabase/Redis antes de soltar al cliente.
-      ws.send(JSON.stringify({ t: "jump", system: to, from: sysId, url: universe.url(to) }));
+      const token = signToken({
+        ...sys.handoffState(c), sys: to, from: sysId,
+        exp: Date.now() + TOKEN_TTL_MS, jti: crypto.randomUUID(),
+      });
+      ws.send(JSON.stringify({ t: "jump", system: to, from: sysId, url: universe.url(to), token }));
       sys.leave(c);
       setTimeout(() => ws.close(1000, "salto"), 50);
     } else if (m.t === "bots" && ALLOW_BOTS) {

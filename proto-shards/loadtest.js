@@ -27,7 +27,7 @@ const SPREAD = +args.spread || 2500;
 const C = P.WORLD / 2;
 
 const wsUrl = http => http.replace(/^http/, "ws");
-const stats = { bytes: 0, snaps: 0, entities: 0, pings: [], jumps: 0, redirects: 0, errors: 0, open: 0 };
+const stats = { bytes: 0, snaps: 0, entities: 0, pings: [], jumps: 0, redirects: 0, errors: 0, open: 0, handoffOk: 0, handoffBad: 0 };
 const bots = [];
 
 async function route(sys) {
@@ -35,8 +35,8 @@ async function route(sys) {
   return (await r.json()).url;
 }
 
-function startClient(i, sys, url, from = -1) {
-  const q = `system=${sys}${from >= 0 ? `&from=${from}` : ""}`;
+function startClient(i, sys, url, from = -1, token = null) {
+  const q = `system=${sys}${from >= 0 ? `&from=${from}` : ""}${token ? `&t=${encodeURIComponent(token)}` : ""}`;
   const ws = new WebSocket(`${wsUrl(url)}/ws?${q}`);
   const bot = bots[i] || (bots[i] = {});
   Object.assign(bot, { ws, sys, gates: [], leaving: false });
@@ -51,10 +51,14 @@ function startClient(i, sys, url, from = -1) {
       return;
     }
     const m = JSON.parse(data.toString());
-    if (m.t === "welcome") bot.gates = m.gates;
+    if (m.t === "welcome") {
+      bot.gates = m.gates;
+      if (m.handoff === "ok") stats.handoffOk++;
+      else if (m.handoff === "rechazado") stats.handoffBad++;
+    }
     else if (m.t === "pong") stats.pings.push(Date.now() - m.c);
     else if (m.t === "redirect") { stats.redirects++; bot.leaving = true; startClient(i, m.system, m.url); }
-    else if (m.t === "jump") { stats.jumps++; bot.leaving = true; startClient(i, m.system, m.url, m.from); }
+    else if (m.t === "jump") { stats.jumps++; bot.leaving = true; startClient(i, m.system, m.url, m.from, m.token); }
   });
   ws.on("close", () => { stats.open--; });
   ws.on("error", () => { stats.errors++; });
@@ -109,7 +113,8 @@ async function shardStats() {
       `${(stats.bytes / dt / 1048576).toFixed(2)} MB/s total | ` +
       `${stats.snaps ? (stats.entities / stats.snaps).toFixed(0) : 0} naves/snapshot | ` +
       `${(stats.snaps / dt / Math.max(1, stats.open)).toFixed(1)} snapshots/s | ` +
-      `ping p50 ${pct(stats.pings, 0.5)} p95 ${pct(stats.pings, 0.95)} ms | saltos ${stats.jumps}`
+      `ping p50 ${pct(stats.pings, 0.5)} p95 ${pct(stats.pings, 0.95)} ms | saltos ${stats.jumps} ` +
+      `(estado conservado ${stats.handoffOk}, rechazado ${stats.handoffBad})`
     );
     stats.bytes = 0; stats.snaps = 0; stats.entities = 0; stats.pings = [];
   }, 5000);
@@ -124,7 +129,8 @@ async function shardStats() {
       for (const y of s.systems.filter(x => x.players || x.bots)) {
         console.log(
           `    sistema ${y.system}: ${y.players} jugadores, ${y.bots} bots | tick ${y.tickMs} ms (máx ${y.tickMax}) | ` +
-          `${(y.bytesPerSec / 1048576).toFixed(2)} MB/s salida | envío ${y.rate.near}/${y.rate.far} Hz | saltados ${y.skipped}`
+          `codificar ${y.encodeMsPerSec} ms/s | ${(y.bytesPerSec / 1048576).toFixed(2)} MB/s salida | ` +
+          `envío ${y.rate.near}/${y.rate.far} Hz | saltados ${y.skipped}`
         );
       }
     }

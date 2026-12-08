@@ -1,8 +1,10 @@
-# Prototipo de shards (v0.1.0)
+# Prototipo de shards (v0.2.0)
 
 Servidor de prueba para ver cómo escala SpaceMMO cuando el universo se
 reparte entre varios procesos. **No toca el juego**: vive aparte en
-`proto-shards/` y no lo despliega ningún workflow.
+`proto-shards/` y no lo despliega ningún workflow de GitHub. En Render hay
+dos servicios (`spacemmo-shard-0` y `spacemmo-shard-1`) que se despliegan
+solos desde la rama `proto-shards`.
 
 ## Qué hace
 
@@ -10,9 +12,13 @@ reparte entre varios procesos. **No toca el juego**: vive aparte en
   `N % número_de_shards`. Todos los shards conocen la misma lista de URLs
   (`SHARDS`), así que cualquiera responde dónde vive un sistema
   (`/route?system=N`) sin Redis ni base de datos.
-- **Salto entre sistemas.** El cliente pide saltar, el shard le devuelve la
-  URL del shard dueño del destino y el cliente se reconecta allí. Aparece
-  junto a la puerta del sistema del que viene.
+- **Salto entre sistemas con estado.** El cliente pide saltar y el shard le
+  devuelve la URL del shard dueño del destino y un **token firmado** con el
+  estado de la nave (nombre, estructura, escudo, carga, saltos y velocidad).
+  El shard de destino comprueba la firma (HMAC con un secreto que solo
+  tienen los shards), que el token es para ese sistema, que no tiene más de
+  30 s y que no se ha usado antes. La nave aparece junto a la puerta del
+  sistema del que viene y conserva la inercia.
 - **Un sistema = una sala**, como el `ChunkRoom` del juego, con lo que ya
   estaba decidido en el documento de diseño:
   - simulación fija a 20 Hz separada del envío de red (5.4, paso 1);
@@ -20,14 +26,21 @@ reparte entre varios procesos. **No toca el juego**: vive aparte en
     replicación siempre de 3000 u (tabla de 5.4 y 8.4.7);
   - sala vacía = sala dormida, y se destruye a los 3 minutos (5.3);
   - física con inercia del crucero Warden.
-- **Área de interés con rejilla** de 1000 u: cada cliente solo recibe lo que
-  tiene a menos de 3000 u.
-- **Snapshots binarios**: 8 bytes por nave (id, x, y, rumbo, flags), en vez
-  del estado de Colyseus. Formato en `public/protocol.js`.
+- **Envío por celdas (v0.2).** El mapa se divide en celdas de 500 u. En
+  cada envío, cada celda se codifica **una sola vez** y el snapshot de cada
+  cliente copia los bloques de las celdas que ve. Solo las celdas que cortan
+  el borde de su radio (o del anillo lejano) se filtran nave a nave.
+- **Deltas (v0.2).** Solo viajan las naves que han cambiado desde el envío
+  anterior, más cada nave una vez por segundo aunque esté quieta
+  (fotograma clave). Las naves que se van o saltan llegan en una lista de
+  bajas.
+- **6 bytes por nave** (7 en el fotograma clave, que lleva tipo y facción):
+  id, posición relativa a la celda en 12+12 bits y rumbo. Formato en
+  `public/protocol.js`. Antes eran 8 bytes.
 - **Visor en Pixi.js** servido por el propio shard: tocar el espacio para
   volar, botón *Saltar*, zoom, y botones para añadir o quitar bots. Arriba
-  muestra fps, ping, KB/s recibidos, naves a la vista, tick del servidor y
-  ritmo de envío.
+  muestra fps, ping, KB/s recibidos, el piloto (nombre, saltos, estructura y
+  escudo), naves a la vista, tick del servidor y ritmo de envío.
 
 Se usa `ws` directamente y no Colyseus: así cada byte y cada milisegundo
 son nuestros y se pueden medir. Si más adelante se quiere Colyseus para
@@ -44,6 +57,7 @@ node loadtest.js --clients 500 --systems 0 --seconds 20 --spread 2000
 ```
 
 `local.js` acepta bots iniciales: `node local.js 2 "0:800,1:600"`.
+Con `PARKED=0.6` delante, el 60 % de los bots se queda quieto.
 
 ## Variables de entorno de un shard
 
@@ -52,10 +66,12 @@ node loadtest.js --clients 500 --systems 0 --seconds 20 --spread 2000
 | `PORT` | Puerto (Render lo pone solo) |
 | `SHARD_ID` | Índice de este shard en `SHARDS` (0, 1, …) |
 | `SHARDS` | URLs públicas de todos los shards, separadas por comas, en el mismo orden en todos |
+| `HANDOFF_SECRET` | Secreto para firmar los tokens de salto. **El mismo en todos los shards.** Sin él se usa uno de pruebas |
 | `SEED_BOTS` | Bots al arrancar, p. ej. `0:500,1:300` |
+| `PARKED` | Fracción de bots que se quedan quietos (0 a 1) |
 | `ALLOW_BOTS` | `0` para que los clientes no puedan añadir bots |
 
-En Render, cada shard es un servicio web aparte (`node shard.js`, raíz
+En Render, cada shard es un servicio web aparte (`node shard.js` dentro de
 `proto-shards`) con su propia URL. Así el cliente se conecta directo al
 shard de su sistema y el balanceador de Render, que reparte al azar, no
 puede mandarlo a otro.
@@ -64,37 +80,41 @@ puede mandarlo a otro.
 
 Máquina de pruebas con 2 núcleos, con los dos shards **y** el generador de
 carga en la misma máquina. Render no tiene la misma CPU: son cifras para
-comparar escenarios, no un techo definitivo.
+comparar versiones, no un techo definitivo. El presupuesto de un tick a
+20 Hz es 50 ms.
 
-| Escenario | Tick medio (máx) | Por cliente | Salida total |
-|---|---|---|---|
-| 500 jugadores en una sola batalla (~290 naves a la vista) | 6,5 ms (20 ms) | 18,5 KB/s | 9 MB/s |
-| 1000 jugadores en una sola batalla (~580 a la vista) | 23,5 ms (**70 ms**) | 37 KB/s | 36 MB/s |
-| 2000 jugadores en 8 sistemas y 2 shards, con saltos | 1,5–2 ms por sistema | 6–8 KB/s | 12–15 MB/s |
+| Escenario | v0.1 tick (máx) | v0.2 tick (máx) | v0.1 por jugador | v0.2 por jugador |
+|---|---|---|---|---|
+| 500 jugadores en una batalla, todos moviéndose | 6,5 ms (20) | 2,5 ms (7) | 18,5 KB/s | 15,5 KB/s |
+| 1000 jugadores en una batalla, todos moviéndose | 17 ms (52) | **6 ms (22)** | 36 KB/s | 30 KB/s |
+| 300 jugadores + 3000 bots, 60 % quietos | 2,4–3,2 ms (11) | 1,1 ms (4) | 21 KB/s | **12,5 KB/s** |
+| 2000 jugadores en 8 sistemas, con saltos | 1,5–2 ms | — | 6–8 KB/s | 6 KB/s |
 
-El presupuesto de un tick a 20 Hz es 50 ms.
+Saltos con estado: 286 de 286 conservaron el estado en la prueba de 2000
+jugadores. Un token reutilizado, manipulado o presentado en otro sistema se
+rechaza y el jugador entra con una nave nueva.
 
 Lo que dicen:
 
-- **Repartir funciona.** 2000 jugadores en 8 sistemas van sobrados, y los
-  saltos entre shards (cientos en la prueba) no dieron errores.
-- **El límite es la batalla concentrada, no el número total de jugadores.**
-  Con 1000 jugadores a menos de 3000 u entre sí, el tick pasa de 50 ms en
-  los picos. El coste crece con jugadores × naves a la vista, porque cada
-  cliente recibe su propio snapshot.
-- **El ancho de banda será el mayor coste.** A 7 KB/s por jugador, 5000
-  jugadores son unos 35 MB/s, alrededor de 90 TB al mes. Hay que reducirlo
-  antes de pensar en producción.
+- **Las batallas grandes caben.** Con 1000 jugadores a la vista unos de
+  otros, el tick medio baja a un tercio y los picos se quedan en 22 ms, por
+  debajo de los 50 ms. Lo que queda es sobre todo el coste de enviar un
+  mensaje por cliente, que no se puede compartir.
+- **Los deltas ayudan donde hay naves quietas, no en plena batalla.** En
+  una batalla todo se mueve, así que solo se ahorran los bytes por nave
+  (-18 %). Con un 60 % de naves paradas, el ancho de banda baja un 40 %.
+- **El ancho de banda sigue siendo el mayor coste.** A 6 KB/s por jugador,
+  5000 jugadores son unos 30 MB/s, alrededor de 78 TB al mes. La siguiente
+  palanca grande es bajar el ritmo de envío con velocidad incluida para que
+  el cliente extrapole, o comprimir.
 
 ## Siguiente paso, por orden de impacto
 
-1. **Codificar cada celda de la rejilla una sola vez por envío** y que los
-   snapshots de los clientes copien bloques ya hechos. Es la mejora más
-   grande para batallas concentradas.
-2. **Deltas**: no reenviar las naves que no han cambiado, y posiciones
-   relativas en menos bytes.
-3. **Excepción de 5.4**: quien te tiene fijado o te ha disparado va siempre
+1. **Velocidad en el snapshot y extrapolación en el cliente**, para bajar
+   el ritmo de envío sin que se note. Es la palanca más grande que queda
+   para el ancho de banda en batallas.
+2. **Excepción de 5.4**: quien te tiene fijado o te ha disparado va siempre
    a ritmo completo.
-4. **Estado de la nave en el salto** (Supabase o Redis): ahora no viaja
-   nada entre shards.
-5. Predicción local de la propia nave en el visor, como en el juego.
+3. **Guardado duradero** en Supabase (7.1): el token solo cubre el salto,
+   no un reinicio del servidor.
+4. Predicción local de la propia nave en el visor, como en el juego.

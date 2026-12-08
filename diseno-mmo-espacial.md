@@ -3178,12 +3178,25 @@ despliega ningún workflow. Detalle completo y cifras en
   (8.4.7), salas que duermen vacías (5.3).
 - **Red:** `ws` directo con snapshots binarios de 8 bytes por nave y área
   de interés por rejilla, en vez del estado de Colyseus.
-- **Lo que salió (máquina de 2 núcleos, generador de carga incluido):**
-  2000 jugadores en 8 sistemas van sobrados (1,5–2 ms de tick por
-  sistema, 6–8 KB/s por jugador); una batalla de 1000 jugadores a la vista
-  unos de otros supera los 50 ms de tick en los picos. El límite es la
-  batalla concentrada, no el total de jugadores, y el ancho de banda será
-  el mayor coste.
+- **Lo que salió en v0.1 (máquina de 2 núcleos, generador de carga
+  incluido):** 2000 jugadores en 8 sistemas van sobrados (1,5–2 ms de tick
+  por sistema, 6–8 KB/s por jugador); una batalla de 1000 jugadores a la
+  vista unos de otros supera los 50 ms de tick en los picos. El límite es
+  la batalla concentrada, no el total de jugadores.
+- **v0.2 — tres cambios:**
+  - *Envío por celdas:* cada celda de 500 u se codifica una vez por envío y
+    los snapshots copian bloques. Batalla de 1000: tick medio de 17 a 6 ms,
+    picos de 52 a 22 ms.
+  - *Deltas:* solo viajan las naves que cambian, más un fotograma clave
+    por nave cada segundo; 6 bytes por nave en vez de 8. En batalla, -18 %
+    de ancho de banda; con un 60 % de naves quietas, -40 %.
+  - *Estado en el salto:* token firmado con HMAC (secreto compartido por
+    los shards, un solo uso, 30 s, ligado al sistema de destino). Sin
+    Redis ni base de datos en el salto; el guardado duradero en Supabase
+    (7.1) sigue aparte.
+- El ancho de banda sigue siendo el mayor coste (unos 6 KB/s por jugador
+  repartido). Siguiente palanca: velocidad en el snapshot y extrapolación
+  en el cliente para bajar el ritmo de envío.
 
 ---
 
